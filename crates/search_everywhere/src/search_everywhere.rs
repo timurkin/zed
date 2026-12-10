@@ -23,7 +23,7 @@ use std::{
         atomic::{self, AtomicBool},
     },
 };
-use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
+use ui::{HighlightedLabel, LabelLike, ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt;
 use project::WorktreeId;
 use settings::Settings;
@@ -232,7 +232,7 @@ impl SearchEverywhereDelegate {
         let syntax_runs = styled_runs_for_code_label(&symbol.label, theme.syntax(), &local_player);
         let label = symbol.label.text.clone();
         let highlight_style = HighlightStyle {
-            background_color: Some(theme.colors().text_accent.alpha(0.3)),
+            color: Some(theme.colors().text_accent),
             ..Default::default()
         };
         let highlights = gpui::combine_highlights(
@@ -264,8 +264,12 @@ impl SearchEverywhereDelegate {
                     h_flex()
                         .gap_2()
                         .child(
-                            StyledText::new(label.clone())
-                                .with_default_highlights(&window_text_style(cx), highlights),
+                            // LabelLike applies the default Label size; StyledText alone
+                            // inherits the (larger) surrounding text size.
+                            LabelLike::new().single_line().child(
+                                StyledText::new(label.clone())
+                                    .with_default_highlights(&label_text_style(cx), highlights),
+                            ),
                         )
                         .child(
                             Label::new(location)
@@ -278,18 +282,87 @@ impl SearchEverywhereDelegate {
     }
 }
 
-fn window_text_style(cx: &App) -> gpui::TextStyle {
+/// Same font and size as a default `Label`, so symbol rows match file rows.
+fn label_text_style(cx: &App) -> gpui::TextStyle {
     let settings = ThemeSettings::get_global(cx);
     gpui::TextStyle {
         color: cx.theme().colors().text,
-        font_family: settings.buffer_font.family.clone(),
-        font_features: settings.buffer_font.features.clone(),
-        font_fallbacks: settings.buffer_font.fallbacks.clone(),
-        font_size: settings.buffer_font_size(cx).into(),
-        font_weight: settings.buffer_font.weight,
+        font_family: settings.ui_font.family.clone(),
+        font_features: settings.ui_font.features.clone(),
+        font_fallbacks: settings.ui_font.fallbacks.clone(),
+        font_size: TextSize::Default.rems(cx).into(),
+        font_weight: settings.ui_font.weight,
         line_height: gpui::relative(1.),
         ..Default::default()
     }
+}
+
+/// Sort key for one result; smaller sorts first. Results outside the project
+/// go last, then JetBrains-like tiers on the item's *name* (exact, prefix,
+/// substring, fuzzy, path-only), then the fuzzy score within a tier.
+type RankKey = (bool, u8, Reverse<OrderedFloat<f64>>);
+
+const TIER_FUZZY: u8 = 3;
+const TIER_PATH_ONLY: u8 = 4;
+
+fn name_tier(name: &str, query: &str) -> u8 {
+    let name = name.to_lowercase();
+    let query = query.to_lowercase();
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    if name == query || stem == query {
+        0
+    } else if name.starts_with(&query) {
+        1
+    } else if name.contains(&query) {
+        2
+    } else {
+        TIER_FUZZY
+    }
+}
+
+fn file_name(path_match: &PathMatch) -> String {
+    let full_path = path_match.path_prefix.join(&path_match.path);
+    let full_path = full_path.as_unix_str();
+    full_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(full_path)
+        .to_string()
+}
+
+/// Ranks file matches by how well their *file name* matches the query; files
+/// that matched only through their directories sort after name matches.
+async fn rank_files(
+    files: Vec<PathMatch>,
+    query: &str,
+    cancel_flag: &AtomicBool,
+    executor: gpui::BackgroundExecutor,
+) -> Vec<(RankKey, Item)> {
+    let names = files.iter().map(file_name).collect::<Vec<_>>();
+    let candidates = names
+        .iter()
+        .enumerate()
+        .map(|(id, name)| StringMatchCandidate::new(id, name))
+        .collect::<Vec<_>>();
+    let name_matches =
+        fuzzy::match_strings(&candidates, query, false, true, files.len(), cancel_flag, executor)
+            .await;
+    let mut name_scores = vec![None; files.len()];
+    for m in name_matches {
+        name_scores[m.candidate_id] = Some(m.score);
+    }
+    files
+        .into_iter()
+        .zip(names)
+        .zip(name_scores)
+        .map(|((file, name), score)| {
+            let key = match score {
+                Some(score) => (false, name_tier(&name, query), Reverse(OrderedFloat(score))),
+                None => (false, TIER_PATH_ONLY, Reverse(OrderedFloat(0.))),
+            };
+            (key, Item::File(file))
+        })
+        .collect()
 }
 
 impl PickerDelegate for SearchEverywhereDelegate {
@@ -341,6 +414,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
         let search_id = util::post_inc(&mut self.search_count) + 1;
 
         let query = query.trim().to_string();
+        log::debug!("search_everywhere: update_matches query={query:?} search_id={search_id}");
         if query.is_empty() {
             self.items.clear();
             self.symbols.clear();
@@ -393,15 +467,32 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 executor.clone(),
             )
             .await;
+            log::debug!(
+                "search_everywhere: {} file matches (search_id={search_id}, cancelled={}, worktree sets={})",
+                files.len(),
+                cancel_flag.load(atomic::Ordering::Acquire),
+                candidate_sets.len()
+            );
             if cancel_flag.load(atomic::Ordering::Acquire) {
                 return;
             }
+            let mut ranked = rank_files(files, &query, &cancel_flag, executor.clone()).await;
+            // Stable: equal keys keep the path matcher's order.
+            ranked.sort_by_key(|(key, _)| *key);
+            let shown_files = ranked
+                .iter()
+                .filter_map(|(_, item)| match item {
+                    Item::File(file) => Some(file.clone()),
+                    Item::Symbol(_) => None,
+                })
+                .collect::<Vec<_>>();
             let Ok(()) = picker.update_in(cx, |picker, window, cx| {
                 let delegate = &mut picker.delegate;
                 if delegate.search_count != search_id {
+                    log::debug!("search_everywhere: stale files result, latest={}", delegate.search_count);
                     return;
                 }
-                delegate.items = files.into_iter().map(Item::File).collect();
+                delegate.items = shown_files.into_iter().map(Item::File).collect();
                 delegate.symbols.clear();
                 picker.set_selected_index(0, None, true, window, cx);
                 cx.notify();
@@ -413,6 +504,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
             let Some(symbols) = symbols_task.await.log_err() else {
                 return;
             };
+            log::debug!("search_everywhere: {} symbols from language servers", symbols.len());
             let Ok((visible, external)) = picker.update(cx, |picker, cx| {
                 let project = picker.delegate.project.read(cx);
                 symbols
@@ -429,12 +521,6 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 return;
             };
 
-            let sort_key = |m: &StringMatch| {
-                (
-                    Reverse(OrderedFloat(m.score)),
-                    symbols[m.candidate_id].label.filter_text().to_string(),
-                )
-            };
             let mut matches = fuzzy::match_strings(
                 &visible,
                 &symbol_query,
@@ -445,7 +531,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 executor.clone(),
             )
             .await;
-            matches.sort_by_cached_key(sort_key);
+            let visible_count = matches.len();
             let mut external_matches = fuzzy::match_strings(
                 &external,
                 &symbol_query,
@@ -456,7 +542,6 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 executor,
             )
             .await;
-            external_matches.sort_by_cached_key(sort_key);
             matches.append(&mut external_matches);
             for m in &mut matches {
                 let filter_start = symbols[m.candidate_id].label.filter_range.start;
@@ -467,17 +552,28 @@ impl PickerDelegate for SearchEverywhereDelegate {
             if cancel_flag.load(atomic::Ordering::Acquire) {
                 return;
             }
+            ranked.extend(matches.into_iter().enumerate().map(|(ix, m)| {
+                let symbol = &symbols[m.candidate_id];
+                let key = (
+                    ix >= visible_count,
+                    name_tier(symbol.label.filter_text(), &symbol_query),
+                    Reverse(OrderedFloat(m.score)),
+                );
+                (key, Item::Symbol(m))
+            }));
+            ranked.sort_by_key(|(key, _)| *key);
 
             picker
-                .update(cx, |picker, _| {
+                .update_in(cx, |picker, window, cx| {
                     let delegate = &mut picker.delegate;
                     if delegate.search_count != search_id {
                         return;
                     }
+                    log::debug!("search_everywhere: {} results", ranked.len());
                     delegate.symbols = symbols;
-                    delegate
-                        .items
-                        .extend(matches.into_iter().map(Item::Symbol));
+                    delegate.items = ranked.into_iter().map(|(_, item)| item).collect();
+                    picker.set_selected_index(0, None, true, window, cx);
+                    cx.notify();
                 })
                 .log_err();
         })
