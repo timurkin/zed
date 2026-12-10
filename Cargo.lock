@@ -16276,6 +16276,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "search_everywhere"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "file_icons",
+ "fuzzy",
+ "fuzzy_nucleo",
+ "gpui",
+ "ordered-float 5.5.0",
+ "picker",
+ "picker_preview",
+ "project",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "sec1"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -22848,6 +22870,7 @@ dependencies = [
  "sandbox",
  "sandbox_linux",
  "search",
+ "search_everywhere",
  "semver",
  "serde",
  "serde_json",
