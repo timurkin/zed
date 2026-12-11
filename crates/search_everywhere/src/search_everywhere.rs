@@ -299,8 +299,30 @@ fn label_text_style(cx: &App) -> gpui::TextStyle {
 
 /// Sort key for one result; smaller sorts first. Results outside the project
 /// go last, then JetBrains-like tiers on the item's *name* (exact, prefix,
-/// substring, fuzzy, path-only), then the fuzzy score within a tier.
-type RankKey = (bool, u8, Reverse<OrderedFloat<f64>>);
+/// substring, fuzzy, path-only), then the kind of result (definitions before
+/// variables/properties that merely reuse a name), then the fuzzy score.
+type RankKey = (bool, u8, u8, Reverse<OrderedFloat<f64>>);
+
+/// Files rank between functions and top-level variables.
+const FILE_KIND_RANK: u8 = 2;
+
+/// Prefer real definitions over symbols that usually just reuse a name, such as
+/// `const { foo } = bar()` or `{ foo: true }` inside another function.
+fn symbol_kind_rank(symbol: &Symbol) -> u8 {
+    use language::SymbolKind as K;
+    let top_level = symbol
+        .container_name
+        .as_deref()
+        .is_none_or(|container| container.trim().is_empty());
+    match symbol.kind {
+        K::Class | K::Interface | K::Struct | K::Enum | K::Module | K::Namespace | K::Package => 0,
+        K::Function | K::Method | K::Constructor | K::Operator | K::Event => 1,
+        K::Variable | K::Constant if top_level => 2,
+        K::EnumMember | K::Field => 3,
+        _ if top_level => 3,
+        _ => 4,
+    }
+}
 
 const TIER_FUZZY: u8 = 3;
 const TIER_PATH_ONLY: u8 = 4;
@@ -357,8 +379,13 @@ async fn rank_files(
         .zip(name_scores)
         .map(|((file, name), score)| {
             let key = match score {
-                Some(score) => (false, name_tier(&name, query), Reverse(OrderedFloat(score))),
-                None => (false, TIER_PATH_ONLY, Reverse(OrderedFloat(0.))),
+                Some(score) => (
+                    false,
+                    name_tier(&name, query),
+                    FILE_KIND_RANK,
+                    Reverse(OrderedFloat(score)),
+                ),
+                None => (false, TIER_PATH_ONLY, FILE_KIND_RANK, Reverse(OrderedFloat(0.))),
             };
             (key, Item::File(file))
         })
@@ -557,6 +584,7 @@ impl PickerDelegate for SearchEverywhereDelegate {
                 let key = (
                     ix >= visible_count,
                     name_tier(symbol.label.filter_text(), &symbol_query),
+                    symbol_kind_rank(symbol),
                     Reverse(OrderedFloat(m.score)),
                 );
                 (key, Item::Symbol(m))

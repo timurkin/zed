@@ -16285,6 +16285,7 @@ dependencies = [
  "fuzzy",
  "fuzzy_nucleo",
  "gpui",
+ "language",
  "log",
  "ordered-float 5.5.0",
  "picker",
